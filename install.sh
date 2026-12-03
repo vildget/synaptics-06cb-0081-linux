@@ -248,6 +248,53 @@ if [ -f "${PAM_KDE_FP}" ]; then
 fi
 
 PAM_POLKIT="/etc/pam.d/polkit-1"
+# SELinux: GDM (xdm_t) runs pam_exec-synaptics-bio-auth which needs podman
+# exec + __pycache__/storage-conf scratch writes. Ship a tiny local module
+# generated with audit2allow from actual denials (see selinux/synbio_gdm.te).
+SELINX_TE="${SCRIPT_DIR}/selinux/synbio_gdm.te"
+if command -v checkmodule >/dev/null 2>&1 && command -v semodule_package >/dev/null 2>&1 && [ -f "${SELINX_TE}" ]; then
+    if [ -f /etc/selinux/config ] && grep -qE '^SELINUX=(enforcing|permissive)' /etc/selinux/config; then
+        # Refresh the module from live denials first, if audit2allow is present,
+        # so new access needs are incorporated at (re)install time.
+        if command -v ausearch >/dev/null 2>&1; then
+            WORKSEL="$(mktemp -d)"
+            ausearch -m avc -ts boot 2>/dev/null | grep 'xdm_t' > "${WORKSEL}/avcs.txt" || true
+            if [ -s "${WORKSEL}/avcs.txt" ]; then
+                audit2allow -i "${WORKSEL}/avcs.txt" -o "${WORKSEL}/synbio_gdm.te" 2>/dev/null || true
+                if [ -s "${WORKSEL}/synbio_gdm.te" ]; then
+                    ( cd "${WORKSEL}" &&
+                      sed -n '/^module /,$p' synbio_gdm.te > synbio_gdm.clean.te &&
+                      if checkmodule -M -m -o synbio_gdm.mod synbio_gdm.clean.te 2>/dev/null; then
+                          semodule_package -o synbio_gdm.pp -m synbio_gdm.mod &&
+                          cp -f synbio_gdm.clean.te "${SELINX_TE}"
+                      fi ) || true
+                fi
+            fi
+        fi
+        ( cd "$(mktemp -d)" &&
+          checkmodule -M -m -o synbio_gdm.mod "${SELINX_TE}" &&
+          semodule_package -o synbio_gdm.pp -m synbio_gdm.mod &&
+          semodule -i synbio_gdm.pp ) && \
+          echo "Installed local SELinux policy module synbio_gdm (allow xdm_t podman/scratch)."
+    fi
+fi
+
+# GNOME (GDM) lockscreen on Fedora lives in /usr/lib/pam.d/gdm-password-auth-substack
+# (not managed by authselect; survives gdm package rebuilds). Insert a
+# sufficient pam_exec gold-hash before the stored-password stack so a correct
+# fingerprint short-circuits unlock, falling straight back to password.
+GDM_LOCK="/usr/lib/pam.d/gdm-password-auth-substack"
+if [ -f "${GDM_LOCK}" ] && ! grep -q "synaptics-bio-auth" "${GDM_LOCK}"; then
+    cp -p "${GDM_LOCK}" "${GDM_LOCK}.orig-bio"
+    {
+        echo "auth       sufficient   pam_exec.so quiet stdout /usr/local/bin/synaptics-bio-auth"
+        grep -vE '^[[:space:]]*(#%PAM)' "${GDM_LOCK}.orig-bio" || true
+    } > "${GDM_LOCK}.tmp"
+    mv "${GDM_LOCK}.tmp" "${GDM_LOCK}"
+    chmod 644 "${GDM_LOCK}"
+    echo "Configured ${GDM_LOCK} (GNOME lockscreen fingerprint unlock)."
+fi
+
 if [ ! -f "${PAM_POLKIT}" ]; then
     if [ -f "/usr/lib/pam.d/polkit-1" ]; then
         cp -p "/usr/lib/pam.d/polkit-1" "${PAM_POLKIT}"

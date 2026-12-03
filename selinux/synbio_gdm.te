@@ -1,0 +1,18 @@
+module synbio_gdm 1.0;
+
+require {
+    type xdm_t;
+    type container_runtime_exec_t;
+    type usr_t;
+    type var_run_t;
+    class file { create execute getattr open read write setattr unlink };
+}
+
+# Synaptics bio helper under GDM (pam_exec from lock screen):
+#   - execute podman /usr/bin/podman (container_runtime_exec_t) incl. open
+#   - read/write/open /run/synaptics-bio/{lock,meta,storage conf} (var_run_t)
+#   - create __pycache__ & per-uid scratch files (usr_t)
+# NOTE: `open` is a real permission — omitting it keeps every open() denied.
+allow xdm_t container_runtime_exec_t:file { execute open read };
+allow xdm_t usr_t:file { create setattr unlink };
+allow xdm_t var_run_t:file { getattr open read write unlink };

@@ -49,12 +49,27 @@ def get_next_finger_id(opt_dir, target_user):
 
 def print_usage():
     print("Usage:")
-    print("  sudo synaptics-bio-enroll [username] [slot 1-10]")
+    print("  sudo synaptics-bio-enroll [--wbf-reset] [--fake-reset] [username] [slot 1-10]")
     print("")
     print("Examples:")
     print("  sudo synaptics-bio-enroll")
     print("  sudo synaptics-bio-enroll kate 1")
     print("  sudo synaptics-bio-enroll kate 2")
+    print("  sudo synaptics-bio-enroll --wbf-reset kate 1")
+    print("  sudo synaptics-bio-enroll --fake-reset kate 1")
+    print("")
+    print("  --wbf-reset   Issue IOCTL_BIOMETRIC_RESET (idle reset) before enrollment.")
+    print("  --fake-reset  Use opt-in Wine image that fakes the blocked 10 00 00 write.")
+    print("")
+    print("Environment:")
+    print("  SYNAPTICS_REAL_FACTORY_RESET=1")
+    print("      DESTRUCTIVE opt-in (requires --fake-reset image): the 10 00 00")
+    print("      factory-reset command is REALLY sent to the sensor, erasing all")
+    print("      fingerprints, pairing keys and calibration stored on it. Only")
+    print("      needed when the sensor still holds state from another owner and")
+    print("      the pairing flow cannot converge otherwise.")
+    print("  SYNAPTICS_FAKE_RESET_RESPONSE=<hex>")
+    print("      Synthetic bulk-IN response for the faked reset write (default 00000000).")
 
 
 def main():
@@ -73,10 +88,20 @@ def main():
         sys.exit(1)
 
     # Parse CLI arguments strictly
+    wbf_reset = False
+    fake_reset = False
+    # DESTRUCTIVE opt-in; the sensor flash is erased when both this is set in
+    # the environment AND --fake-reset is passed. Computed once, early, so the
+    # banner and container env agree.
+    real_reset = os.environ.get("SYNAPTICS_REAL_FACTORY_RESET") == "1"
     target_user = None
     finger_id = None
     for arg in args:
-        if arg.startswith("-"):
+        if arg == "--wbf-reset":
+            wbf_reset = True
+        elif arg == "--fake-reset":
+            fake_reset = True
+        elif arg.startswith("-"):
             print(f"Error: Unknown option '{arg}'.", file=sys.stderr)
             print_usage()
             sys.exit(1)
@@ -121,6 +146,14 @@ def main():
     if not os.path.exists(base_enroll_exe):
         print(f"Error: {base_enroll_exe} not found.", file=sys.stderr)
         sys.exit(1)
+    # Opt-in instrumentation: the breakpoint-table-patched copy of enroll.exe
+    # is kept next to the stock one; scripts/patch-harness-breakpoints.py
+    # creates it. Only used when SYNAPTICS_SANDBOX_BREAKPOINTS=1.
+    sandbox_bp = os.environ.get("SYNAPTICS_SANDBOX_BREAKPOINTS") == "1"
+    if sandbox_bp:
+        bp_exe = os.path.join(opt_dir, "enroll-breakpoints.exe")
+        if os.path.isfile(bp_exe):
+            base_enroll_exe = bp_exe
 
     # Acquire hardware mutex lock
     lock_fd = bio.acquire_hardware_lock(mode="interactive", timeout=3.5)
@@ -130,7 +163,11 @@ def main():
 
     pid = os.getpid()
     container_name = f"synaptics-bio-enroll-{pid}"
-    patched_exe_name = f"enroll-{target_uid}-{pid}.exe"
+    patched_exe_name = (
+        f"enroll-fake-reset-{target_uid}-{pid}.exe" if fake_reset
+        else f"enroll-reset-{target_uid}-{pid}.exe" if wbf_reset
+        else f"enroll-{target_uid}-{pid}.exe"
+    )
     patched_exe_path = os.path.join(opt_dir, patched_exe_name)
     clean_env = bio.get_clean_env(0)
     container_state = {"needs_rm": False}
@@ -176,6 +213,18 @@ def main():
     print("==========================================================")
     print(f"Target User : {target_user} (UID: {target_uid})")
     print(f"Finger Slot : #{finger_id} (Slot 1-10)")
+    print(f"WBF Reset   : {'yes (WBDI idle reset)' if wbf_reset else 'no'}")
+    if fake_reset and real_reset:
+        print("Fake Reset  : REAL MODE (SYNAPTICS_REAL_FACTORY_RESET=1)")
+        print("")
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        print("!! DESTRUCTIVE RESET ENABLED: the next step ERASES ALL   !!")
+        print("!! fingerprints, pairing keys and calibration data from !!")
+        print("!! the sensor chip itself. This cannot be undone.       !!")
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        print("")
+    else:
+        print(f"Fake Reset  : {'yes (synthetic write response)' if fake_reset else 'no'}")
     print("")
     print("Instructions:")
     print("1. When prompted, place your finger centered on the sensor.")
@@ -208,12 +257,46 @@ def main():
 
     # 5. Validate and patch enrollment binary with unique RID and SubFactor
     try:
-        bio.patch_enroll_binary(base_enroll_exe, patched_exe_path, target_user, target_uid, finger_id)
+        if wbf_reset:
+            bio.patch_enroll_binary_with_wbf_reset(
+                base_enroll_exe, patched_exe_path, target_user, target_uid, finger_id
+            )
+        else:
+            bio.patch_enroll_binary(
+                base_enroll_exe, patched_exe_path, target_user, target_uid, finger_id
+            )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    image = bio.find_container_image(clean_env)
+    if fake_reset:
+        image = "localhost/wine:validity-fake-reset"
+        exists = subprocess.run(
+            ["podman", "image", "exists", image],
+            env=clean_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if exists.returncode != 0:
+            print(f"Error: {image} is not installed.", file=sys.stderr)
+            print("Build it with: sudo bash scripts/build-fake-reset-image.sh", file=sys.stderr)
+            sys.exit(1)
+    else:
+        image = bio.find_container_image(clean_env)
+
+    if fake_reset:
+        fake_response = os.environ.get("SYNAPTICS_FAKE_RESET_RESPONSE", "00000000")
+        fake_env = [
+            "-e", "SYNAPTICS_FAKE_FACTORY_RESET=1",
+            "-e", f"SYNAPTICS_FAKE_RESET_RESPONSE={fake_response}",
+        ]
+        # DESTRUCTIVE opt-in (see banner):
+        # delivered to the sensor instead of being swallowed, and the driver
+        # runs its real unpair/flash-format/re-pair sequence.
+        if real_reset:
+            fake_env.extend(["-e", "SYNAPTICS_REAL_FACTORY_RESET=1"])
+    else:
+        fake_env = []
 
     cmd = [
         "podman", "run", "--rm",
@@ -223,17 +306,35 @@ def main():
         "--cap-drop=ALL",
         "--security-opt", "label=disable",
         "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
-        "--device", dev_path,
+        *bio.get_usb_container_device_args(),
         "-e", "HOME=/tmp",
-        "-e", "WINEPREFIX=/tmp/.wine",
+        # The DLL binds its on-flash database to the host MachineGuid read from
+        # the Windows registry. A fresh per-run prefix gets a new random
+        # MachineGuid every time, so the DLL "ValidateDatabase" check fails,
+        # unpairs the sensor (UnpairingContext=11 + empty PairingData write)
+        # and forces it to reboot: pairing can never stick. A persistent
+        # prefix keeps the MachineGuid (and any other host identity data)
+        # stable across runs. прожив in opt_dir means the existing
+        # opt_dir bind already provides it inside the container.
+        "-e", f"WINEPREFIX={os.path.join(opt_dir, 'wine-prefix')}",
         "-e", "WINEPATH=/usr/lib/gcc/x86_64-w64-mingw32/10-win32;/usr/x86_64-w64-mingw32/lib",
-        "-e", "WINEDEBUG=fixme-all,err-all,trace+winusb",
+        "-e", "WINEDEBUG=fixme-all,err-all,err+bcrypt,trace+winusb,trace+bcrypt",
         "-w", opt_dir,
-        "-e", "USB_SCRIPT=/tmp/usb-trace.txt",
+        "-e", f"USB_SCRIPT={os.path.join(opt_dir, 'usb-trace.txt')}",
+        # Opt-in driver instrumentation (breakpoint instrumentation from the
+        # upstream sandbox). The prebuilt binary's breakpoint table is
+        # byte-patched by scripts/patch-harness-breakpoints.py: entry 2 becomes
+        # the sensor-type print at 0x1800666B0 and entry 3 the timeslot-table
+        # print at 0x180087540. Strictly diagnostic; never enabled by default.
+        *(
+            ["-e", "SANDBOX_BREAKPOINTS=1"]
+            if os.environ.get("SYNAPTICS_SANDBOX_BREAKPOINTS") == "1" else []
+        ),
         "-v", f"{opt_dir}:{opt_dir}",
+        *fake_env,
         image,
         "sh", "-c",
-        'mkdir -p /tmp/.wine/drive_c && cp "$1/usb.txt" /tmp/.wine/drive_c/usb.txt && exec wine64 "./$2" enroll',
+        'mkdir -p "$1/wine-prefix/drive_c" && cp "$1/usb.txt" "$1/wine-prefix/drive_c/usb.txt" && exec wine64 "./$2" enroll',
         "_", opt_dir, patched_exe_name,
     ]
 
@@ -246,7 +347,10 @@ def main():
 
     bio.secure_append_log(
         log_file,
-        f"\n--- Enrollment started at {time.ctime()} (User: {target_user}, UID: {target_uid}, Finger: #{finger_id}) ---\n",
+        f"\n--- Enrollment started at {time.ctime()} (User: {target_user}, UID: {target_uid}, "
+        f"Finger: #{finger_id}, WBF reset before enrollment: {'yes' if wbf_reset else 'no'}, "
+        f"Fake factory reset: {'yes' if fake_reset else 'no'}, "
+        f"REAL destructive factory reset: {'yes' if real_reset else 'no'}) ---\n",
     )
 
     try:
@@ -340,6 +444,13 @@ def main():
             except Exception:
                 pass
         bio.ensure_calibration_permissions(opt_dir)
+        bio.ensure_wine_prefix_readable(opt_dir)
+        trace_path = os.path.join(opt_dir, "usb-trace.txt")
+        if os.path.exists(trace_path):
+            try:
+                os.chmod(trace_path, 0o600)
+            except OSError:
+                pass
 
         try:
             subprocess.run(["usbreset", "06cb:0081"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)

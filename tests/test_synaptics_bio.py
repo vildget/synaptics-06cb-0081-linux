@@ -207,6 +207,59 @@ class TestBinaryPatchersAndIdentities(unittest.TestCase):
             res_dom = bio.parse_identify_buffer(_make_identify_line(1006, "alex@co", rc=0))
             self.assertEqual(res_dom["label"], "alex@co")
 
+    def test_patch_enroll_binary_with_wbf_reset(self):
+        enroll_src = os.path.join(REPO_ROOT, "src", "enroll.exe")
+        with tempfile.TemporaryDirectory() as tmp:
+            normal_dst = os.path.join(tmp, "enroll-normal.exe")
+            bio.patch_enroll_binary(enroll_src, normal_dst, "alexander", 1004, finger_id=3)
+            with open(normal_dst, "rb") as f:
+                normal = f.read()
+            self.assertEqual(normal[0x3E94:0x3E9E], b"\x90" * 10)
+
+            reset_dst = os.path.join(tmp, "enroll-reset.exe")
+            bio.patch_enroll_binary_with_wbf_reset(
+                enroll_src, reset_dst, "alexander", 1004, finger_id=3
+            )
+            with open(reset_dst, "rb") as f:
+                patched = f.read()
+
+            # call _Z5resetv (VMA 0x401f8a) from VMA 0x404894, leaving 5 NOPs.
+            self.assertEqual(patched[0x3E94:0x3E99], bytes.fromhex("e8f1d6ffff"))
+            self.assertEqual(patched[0x3E99:0x3E9E], b"\x90" * 5)
+            self.assertEqual(stat.S_IMODE(os.stat(reset_dst).st_mode), 0o700)
+
+            # The normal enrollment patches must be unchanged.
+            self.assertEqual(struct.unpack_from("<I", patched, 0x1413)[0], 1004)
+            self.assertEqual(struct.unpack_from("<I", patched, 0x143A)[0], 0xF7)
+            self.assertEqual(struct.unpack_from("<I", patched, 0x1447)[0], 8)
+            self.assertEqual(patched[0x144D:0x1455], b"alexand\x00")
+            self.assertEqual(patched[0x3EAA:0x3EAC], b"\x90\x90")
+            self.assertEqual(patched[0x3EBD:0x3EBF], b"\xeb\x41")
+
+            # Reject a source whose reset call site is no longer a 10-byte NOP block.
+            bad_site = os.path.join(tmp, "bad-reset-site.exe")
+            with open(enroll_src, "rb") as f:
+                bad_data = bytearray(f.read())
+            bad_data[0x3E94] = 0xCC
+            with open(bad_site, "wb") as f:
+                f.write(bad_data)
+            with self.assertRaises(ValueError):
+                bio.patch_enroll_binary_with_wbf_reset(
+                    bad_site, reset_dst, "alex", 1000, finger_id=1
+                )
+
+            # A source with a valid reset block but corrupted base signatures is rejected.
+            bad_base = os.path.join(tmp, "bad-base.exe")
+            with open(enroll_src, "rb") as f:
+                bad_data = bytearray(f.read())
+            bad_data[0x1413:0x1417] = b"\x00\x00\x00\x00"
+            with open(bad_base, "wb") as f:
+                f.write(bad_data)
+            with self.assertRaises(ValueError):
+                bio.patch_enroll_binary_with_wbf_reset(
+                    bad_base, reset_dst, "alex", 1000, finger_id=1
+                )
+
     def test_identities_update_and_delete(self):
         with tempfile.TemporaryDirectory() as tmp:
             bio.update_identities_file(tmp, "kate", 1)
@@ -237,12 +290,81 @@ class TestBinaryPatchersAndIdentities(unittest.TestCase):
 
 
 class TestHelperScripts(unittest.TestCase):
+    def test_fake_reset_build_inputs(self):
+        patch_path = os.path.join(REPO_ROOT, "container", "fake-reset.patch")
+        with open(patch_path, "r", encoding="utf-8") as f:
+            patch_text = f.read()
+        self.assertIn("SYNAPTICS_FAKE_FACTORY_RESET", patch_text)
+        self.assertIn("SYNAPTICS_FAKE_RESET_RESPONSE", patch_text)
+        self.assertIn("fake_reset_pending", patch_text)
+        self.assertIn("Synthetic success for factory-reset-like write", patch_text)
+        self.assertIn("abort();", patch_text)
+        self.assertIn("transfer_should_reconnect", patch_text)
+        self.assertIn("Reopened device after re-enumeration", patch_text)
+        # Destructive real-reset escape hatch (explicit env opt-in only)
+        self.assertIn("SYNAPTICS_REAL_FACTORY_RESET", patch_text)
+        self.assertIn("REAL factory reset requested", patch_text)
+        self.assertIn("device_is_open", patch_text)
+
+        containerfile = os.path.join(REPO_ROOT, "container", "Containerfile")
+        with open(containerfile, "r", encoding="utf-8") as f:
+            container_text = f.read()
+        self.assertIn("ARG FAKE_RESET=0", container_text)
+        self.assertIn("COPY fake-reset.patch", container_text)
+        self.assertIn('[ "${FAKE_RESET}" = "1" ]', container_text)
+        self.assertIn("synaptics.fake-reset-patch", container_text)
+        self.assertIn("synaptics.containerfile-sha", container_text)
+        self.assertIn("COPY ecdsa-sign-setup.patch", container_text)
+        # The fork's bcrypt dlopens the unversioned "libcrypto.so"; the
+        # runtime stage must provide it or the pairing ECDH path crashes
+        # with call-through-NULL (pBN_CTX_new not resolved).
+        self.assertIn("ln -sf libcrypto.so.1.1", container_text)
+
+        ecdsa_path = os.path.join(REPO_ROOT, "container", "ecdsa-sign-setup.patch")
+        with open(ecdsa_path, "r", encoding="utf-8") as f:
+            ecdsa_text = f.read()
+        self.assertIn("pECDSA_sign_setup", ecdsa_text)
+        # the old hex2bn path must be REMOVED (a '-' deletion line), i.e. it
+        # may only appear prefixed by '-'.
+        for line in ecdsa_text.splitlines():
+            if "pBN_hex2bn(&kinv, kinv_hex)" in line:
+                self.assertTrue(line.lstrip().startswith("-"),
+                                f"hex2bn path still active: {line!r}")
+
+        build_script = os.path.join(REPO_ROOT, "scripts", "build-fake-reset-image.sh")
+        with open(build_script, "r", encoding="utf-8") as f:
+            script_text = f.read()
+        self.assertIn("--build-arg FAKE_RESET=1", script_text)
+        self.assertIn("localhost/wine:validity-fake-reset", script_text)
+        self.assertIn('RUN_ROOT="/run/synaptics-bio/containers-setup-run"', script_text)
+        self.assertIn("zstd -T0 -q -f -o", script_text)
+        self.assertIn("FAKE_RESET_PATCH_SHA", script_text)
+        self.assertIn("IMAGE_PATCH_SHA", script_text)
+        # Containerfile changes (like the libcrypto.so symlink) must also
+        # trigger a rebuild, not only fake-reset.patch content changes.
+        self.assertIn("CONTAINERFILE_SHA", script_text)
+        self.assertIn("IMAGE_CONTAINERFILE_SHA", script_text)
+
+        # The CLI forwards the real-reset opt-in into the container and only
+        # via an explicit environment flag (never by default).
+        with open(os.path.join(REPO_ROOT, "bin", "synaptics-bio-enroll"), encoding="utf-8") as f:
+            enroll_text = f.read()
+        self.assertIn("SYNAPTICS_REAL_FACTORY_RESET", enroll_text)
+        self.assertIn('"-e", "SYNAPTICS_REAL_FACTORY_RESET=1"', enroll_text)
+        self.assertIn("DESTRUCTIVE RESET ENABLED", enroll_text)
+
     def test_patch_driver_idempotent(self):
         mod = _load_script_module("scripts/patch-driver.py", "patch_driver")
         with tempfile.TemporaryDirectory() as tmp:
             dll = os.path.join(tmp, "synaWudfBioUsb.dll")
-            buf = bytearray(0x20000)
+            buf = bytearray(0x40000)
             buf[mod.EXPECTED_OFFSET : mod.EXPECTED_OFFSET + len(mod.ORIG_PATTERN)] = mod.ORIG_PATTERN
+            # Site 2 fixture: group + anchor at the real offset, plus a decoy
+            # group (without the anchor tail) to exercise the anchor search.
+            decoy = len(mod.SITE2_GROUP)
+            buf[decoy : decoy + len(mod.SITE2_GROUP)] = mod.SITE2_GROUP
+            off2 = mod.EXPECTED_OFFSET_SITE2
+            buf[off2 : off2 + len(mod.SITE2_SEARCH)] = mod.SITE2_SEARCH
             with open(dll, "wb") as f:
                 f.write(buf)
 
@@ -253,14 +375,79 @@ class TestHelperScripts(unittest.TestCase):
                 patched[mod.EXPECTED_OFFSET : mod.EXPECTED_OFFSET + len(mod.PATCH_PATTERN)],
                 mod.PATCH_PATTERN,
             )
+            self.assertEqual(
+                patched[off2 : off2 + len(mod.SITE2_PATCH)],
+                mod.SITE2_PATCH,
+            )
+            # The anchor bytes following the site-2 group must be preserved.
+            anchor_at = off2 + len(mod.SITE2_PATCH)
+            self.assertEqual(
+                patched[anchor_at : anchor_at + len(mod.SITE2_ANCHOR)],
+                mod.SITE2_ANCHOR,
+            )
+            # The decoy group (no anchor tail) must remain untouched.
+            self.assertEqual(
+                patched[decoy : decoy + len(mod.SITE2_GROUP)],
+                mod.SITE2_GROUP,
+            )
             # Second invocation is idempotent
             self.assertTrue(mod.patch_dll(dll))
 
             # Unrecognized file fails cleanly
             bad = os.path.join(tmp, "other.dll")
             with open(bad, "wb") as f:
-                f.write(b"\x00" * 0x20000)
+                f.write(b"\x00" * 0x40000)
             self.assertFalse(mod.patch_dll(bad))
+
+    def test_get_usb_container_device_args(self):
+        # Root (enroll path): whole bus dir bind + USB char-major cgroup rule.
+        args = bio.get_usb_container_device_args(euid=0)
+        self.assertEqual(
+            args,
+            ["-v", "/dev/bus/usb:/dev/bus/usb", "--device-cgroup-rule", "c 189:* rmw"],
+        )
+
+        # Rootless (PAM path): no device cgroup rule, bind only.
+        user_args = bio.get_usb_container_device_args(euid=1000)
+        self.assertEqual(user_args, ["-v", "/dev/bus/usb:/dev/bus/usb"])
+
+        # Neither path passes a bare directory to --device (per-node resolution
+        # in some podman versions hides re-enumerated nodes).
+        self.assertNotIn("--device", args)
+        self.assertNotIn("--device", user_args)
+
+        # Both CLI entry points use the helper for the podman device args.
+        for script in ("bin/synaptics-bio-enroll", "bin/synaptics-bio-auth"):
+            with open(os.path.join(REPO_ROOT, script), encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("get_usb_container_device_args", text)
+            self.assertNotIn('"--device", dev_path', text)
+
+    def test_persistent_wine_prefix(self):
+        """The DLL binds its on-flash DB to the host MachineGuid (registry).
+
+        A fresh per-run prefix gets a new random MachineGuid, making the DLL
+        fail ValidateDatabase, unpair the sensor and reboot it every run.
+        Both CLIs must therefore use the persistent shared prefix
+        (/opt/synaptics-bio/wine-prefix): enroll directly, auth via a
+        per-run tmpfs copy.
+        """
+        enroll_text = open(
+            os.path.join(REPO_ROOT, "bin", "synaptics-bio-enroll"), encoding="utf-8"
+        ).read()
+        auth_text = open(
+            os.path.join(REPO_ROOT, "bin", "synaptics-bio-auth"), encoding="utf-8"
+        ).read()
+        lib_text = open(
+            os.path.join(REPO_ROOT, "lib", "synaptics_bio_common.py"), encoding="utf-8"
+        ).read()
+        for text in (enroll_text, auth_text, lib_text):
+            self.assertNotIn("WINEPREFIX=/tmp/.wine", text)
+        self.assertIn("wine-prefix", enroll_text)
+        self.assertIn("ensure_wine_prefix_readable", enroll_text)
+        self.assertIn("wine-prefix", auth_text)
+        self.assertIn("WINEPREFIX=/tmp/prefix", auth_text)
+        self.assertIn("def ensure_wine_prefix_readable", lib_text)
 
     def test_patch_lockscreen_apply_preserve_mode_and_revert(self):
         mod = _load_script_module("scripts/patch-lockscreen.py", "patch_lockscreen")

@@ -218,7 +218,7 @@ def main():
     write_log(f"UID={os.getuid()} EUID={os.geteuid()}\n")
 
     if not quiet_mode:
-        print(f"[Fingerprint] Sensor initializing for {target_user} (~5s)...", flush=True)
+        print("Initializing fingerprint sensor...", flush=True)
 
     # 1. Clean up stale identify.exe processes owned by this UID
     subprocess.run(
@@ -306,12 +306,17 @@ def main():
                 "--net=none",
                 "--cap-drop=ALL",
                 "--security-opt", "label=disable",
+                # Persistent shared Wine prefix (same rationale as in
+                # synaptics-bio-enroll: a fresh per-run prefix changes the host
+                # MachineGuid, which makes the DLL fail ValidateDatabase and
+                # unpair the sensor). Auth runs in user sessions and must not
+                # write to the shared prefix, so copy it into per-run tmpfs.
                 "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
-                "--device", dev_path,
+                *bio.get_usb_container_device_args(),
                 "-e", "HOME=/tmp",
-                "-e", "WINEPREFIX=/tmp/.wine",
+                "-e", "WINEPREFIX=/tmp/prefix",
                 "-e", "WINEPATH=/usr/lib/gcc/x86_64-w64-mingw32/10-win32;/usr/x86_64-w64-mingw32/lib",
-                "-e", "WINEDEBUG=fixme-all,err-all,trace+winusb",
+                "-e", "WINEDEBUG=fixme-all,err-all,err+bcrypt,trace+winusb,trace+bcrypt",
                 "-w", opt_dir,
                 "-e", "USB_SCRIPT=/tmp/usb-trace.txt",
             ]
@@ -319,7 +324,7 @@ def main():
             + [
                 image,
                 "sh", "-c",
-                'mkdir -p /tmp/.wine/drive_c && cp "$1/usb.txt" /tmp/.wine/drive_c/usb.txt && exec wine64 ./identify.exe identify',
+                'mkdir -p /tmp/prefix && cp -a "$1/wine-prefix/." /tmp/prefix/ 2>/dev/null; mkdir -p /tmp/prefix/drive_c && cp "$1/usb.txt" /tmp/prefix/drive_c/usb.txt && exec wine64 ./identify.exe identify',
                 "_", opt_dir,
             ]
         )
@@ -392,11 +397,11 @@ def main():
                     ready_announced = True
                     if not quiet_mode:
                         if lockscreen_mode:
-                            print(f"[Fingerprint Auth] >>> Place enrolled finger to authenticate as '{target_user}' <<<", flush=True)
+                            print("Touch the reader to unlock", flush=True)
                         elif compact_mode:
-                            print(f"[Fingerprint] Touch sensor to authenticate as '{target_user}'", flush=True)
+                            print("Touch the reader to continue", flush=True)
                         else:
-                            print(f"\n[Fingerprint Auth] >>> Place enrolled finger to authenticate as '{target_user}' <<<", flush=True)
+                            print("\nTouch the reader to authenticate", flush=True)
 
                 # Polling loop entered (-7! indicates sensor is actively awaiting finger touch on pipe 131)
                 if ready_announced and "libusb_interrupt_transfer=-7!" in line:
@@ -406,7 +411,7 @@ def main():
                 if ready_announced and not contact_detected and ("sz=80" in line or (polling_armed and "libusb_interrupt_transfer=0!" in line)):
                     contact_detected = True
                     if not quiet_mode and not lockscreen_mode:
-                        print("[Fingerprint] Contact detected, scanning...", flush=True)
+                        print("Scanning for fingerprint...", flush=True)
 
                 # Capture decrypted payload label (cross-checked once authoritative 0x888/0x1890 buffer arrives)
                 dec_lbl = bio.parse_decrypted_identity_label(line)
@@ -440,11 +445,11 @@ def main():
                         can_retry = (attempt < max_attempts) and ((total_timeout - (time.monotonic() - start_time)) > 4)
                         if not quiet_mode:
                             if can_retry:
-                                print("Fingerprint not recognized, please scan again. Re-initializing sensor (~5s)...", flush=True)
+                                print("Fingerprint not recognized", flush=True)
                             elif lockscreen_mode:
-                                print("Fingerprint not recognized. Adjust finger or use password.", flush=True)
+                                print("Fingerprint not recognized — use your password", flush=True)
                             else:
-                                print("[Fingerprint] Not recognized. Falling back to password...", flush=True)
+                                print("Fingerprint not recognized — falling back to your password", flush=True)
                         break
 
                 # Explicit no-match error string (if not already handled by parse_identify_buffer)
@@ -454,11 +459,11 @@ def main():
                     can_retry = (attempt < max_attempts) and ((total_timeout - (time.monotonic() - start_time)) > 4)
                     if not quiet_mode:
                         if can_retry:
-                            print("Fingerprint not recognized, please scan again. Re-initializing sensor (~5s)...", flush=True)
+                            print("Fingerprint not recognized", flush=True)
                         elif lockscreen_mode:
-                            print("Fingerprint not recognized. Adjust finger or use password.", flush=True)
+                            print("Fingerprint not recognized — use your password", flush=True)
                         else:
-                            print("[Fingerprint] Not recognized. Falling back to password...", flush=True)
+                            print("Fingerprint not recognized — falling back to your password", flush=True)
                     break
 
             if proc and proc.poll() is None:
@@ -507,23 +512,23 @@ def main():
 
     if success:
         if not quiet_mode:
-            print(f"[Fingerprint verified for {target_user}]", flush=True)
+            print(f"Fingerprint verified for {target_user}", flush=True)
         write_log(f"Result: SUCCESS (Target: {target_user}, RID: {matched_rid}, Label: {matched_identity})\n")
         sys.exit(0)
     elif wrong_user_desc:
         if not quiet_mode:
             if compact_mode or lockscreen_mode:
-                print(f"[Fingerprint] Scanned finger belongs to '{wrong_user_desc}', not '{target_user}'.", flush=True)
+                print(f"That fingerprint belongs to '{wrong_user_desc}', not '{target_user}'.", flush=True)
             else:
-                print(f"\n[Fingerprint] Scanned finger belongs to '{wrong_user_desc}', not '{target_user}'.", flush=True)
+                print(f"\nThat fingerprint belongs to '{wrong_user_desc}', not '{target_user}'.", flush=True)
         write_log(f"Result: DENIED (Target: {target_user}, Matched RID: {matched_rid}, Label: {matched_identity})\n")
         sys.exit(1)
     else:
         if not quiet_mode and not no_match_detected:
             if lockscreen_mode:
-                print("Fingerprint timeout or sensor unavailable. Adjust finger or use password.", flush=True)
+                print("Fingerprint reader unavailable — use your password", flush=True)
             else:
-                print("[Fingerprint] Sensor timeout or unavailable. Falling back to password...", flush=True)
+                print("Fingerprint reader unavailable — falling back to your password", flush=True)
         write_log(f"Result: FAIL/FALLBACK (Target: {target_user})\n")
         if not lockscreen_mode or bio.is_screen_locked(uid):
             try:

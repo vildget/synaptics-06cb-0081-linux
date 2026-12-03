@@ -1,0 +1,352 @@
+--- a/dlls/winusb/winusb.c
++++ b/dlls/winusb/winusb.c
+@@ -11,6 +11,27 @@
+ #include <sys/stat.h>
+ 
+ #include "wine/debug.h"
++
++static volatile int fake_reset_pending = 0;
++static unsigned char fake_reset_response[4096];
++static ULONG fake_reset_response_len = 0;
++
++static void load_fake_reset_response(void)
++{
++    const char *hex = getenv("SYNAPTICS_FAKE_RESET_RESPONSE");
++    fake_reset_response_len = 0;
++    if(!hex)
++        return;
++    while(hex[0] && hex[1] && fake_reset_response_len < sizeof(fake_reset_response)) {
++        char pair[3] = { hex[0], hex[1], 0 };
++        char *end = NULL;
++        unsigned long value = strtoul(pair, &end, 16);
++        if(end != pair + 2)
++            break;
++        fake_reset_response[fake_reset_response_len++] = (unsigned char)value;
++        hex += 2;
++    }
++}
+ 
+ #undef _WIN32
+ #undef _WIN64
+@@ -59,6 +80,124 @@
+     }
+ }
+ 
++/* The sensor re-enumerates after a firmware/pairing update.  The Windows
++ * driver transparently survives that through PnP, but this emulation keeps a
++ * single libusb handle.  Reopen the matching device in place so the driver's
++ * cached WINUSB_INTERFACE_HANDLE stays valid. */
++/* A reconnect attempt may leave info->dev NULL (device not back yet).  Let
++ * every transfer function fail fast and cleanly instead of handing NULL to
++ * libusb (which crashes in libusb_handle_events). */
++static WINBOOL device_is_open(struct driver_info *info)
++{
++    if(!info->dev) {
++        WARN("transfer without open device recheck\n");
++        SetLastError(1167); /* ERROR_DEVICE_NOT_CONNECTED */
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static int open_matching_device(struct driver_info *info, int do_reset)
++{
++    libusb_device **dev_list;
++    int i, j;
++    int dev_cnt = libusb_get_device_list(info->ctx, &dev_list);
++
++    for(i = 0; i < dev_cnt; i++) {
++        struct libusb_device_descriptor descriptor;
++        libusb_get_device_descriptor(dev_list[i], &descriptor);
++
++        for(j = 0; j < info->supported_devices_cnt; j++) {
++            if(info->supported_devices[j].vend_id == descriptor.idVendor &&
++                    info->supported_devices[j].prod_id == descriptor.idProduct) {
++                libusb_device_handle *new_dev = NULL;
++                TRACE("scan: found %04x:%04x bus %d dev %d\n",
++                      descriptor.idVendor, descriptor.idProduct,
++                      libusb_get_bus_number(dev_list[i]),
++                      libusb_get_device_address(dev_list[i]));
++                if(libusb_open(dev_list[i], &new_dev) != 0) {
++                    TRACE("open not ready yet\n");
++                    continue;
++                }
++                if(do_reset)
++                    libusb_reset_device(new_dev);
++                /* The freshly enumerated device may not be ready yet; treat
++                 * configuration/claim failures as "not ready" and retry on
++                 * the next poll. */
++                if(libusb_set_configuration(new_dev, 1) < 0) {
++                    TRACE("set_configuration not ready yet\n");
++                    libusb_close(new_dev);
++                    continue;
++                }
++                if(libusb_claim_interface(new_dev, 0) < 0) {
++                    TRACE("claim_interface not ready yet\n");
++                    libusb_close(new_dev);
++                    continue;
++                }
++                /* New device ready: only NOW drop the stale handle so any
++                 * concurrently submitted transfer on it stays consistent
++                 * until this point. */
++                if(info->dev) {
++                    libusb_close(info->dev);
++                    info->dev = NULL;
++                }
++                info->dev = new_dev;
++                libusb_free_device_list(dev_list, 1);
++                return 1;
++            }
++        }
++    }
++
++    TRACE("scan done: %d devices, no matching 06cb:0081 yet\n", dev_cnt);
++    libusb_free_device_list(dev_list, 1);
++    return 0;
++}
++
++static int transfer_should_reconnect(int rc)
++{
++    return rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_IO;
++}
++
++static int reconnect_device(struct driver_info *info)
++{
++    int attempt;
++
++    TRACE("Device disappeared; waiting for re-enumeration\n");
++    if(info->dev) {
++        libusb_close(info->dev);
++        info->dev = NULL;
++    }
++
++    for(attempt = 0; attempt < 50; attempt++) {
++        usleep(100000);
++        if(open_matching_device(info, 0)) {
++            TRACE("Reopened device after re-enumeration (attempt %d)\n", attempt + 1);
++            return 1;
++        }
++        /* Halfway through the window retry enumeration through a brand new
++         * libusb context, in case the old one stopped seeing newly
++         * enumerated devices (udev monitor / ctx cache quirks inside
++         * containers). */
++        if(attempt == 24) {
++            libusb_context *fresh = NULL;
++            TRACE("retrying enumeration with a fresh libusb context\n");
++            if(info->dev) {
++                libusb_close(info->dev);
++                info->dev = NULL;
++            }
++            if(info->ctx)
++                libusb_exit(info->ctx);
++            info->ctx = NULL;
++            libusb_init(&fresh);
++            info->ctx = fresh;
++            fresh = NULL;
++        }
++    }
++
++    ERR("Device did not re-enumerate\n");
++    return 0;
++}
++
+ 
+ WINBOOL WINAPI 
+ WinUsb_GetDescriptor(
+@@ -81,6 +220,15 @@
+                     LIBUSB_REQUEST_GET_DESCRIPTOR, dti,
+                     LanguageID, Buffer, (uint16_t) BufferLength, 1000);
+ 
++        {
++            int recoveries = 0;
++            while(rc < 0 && transfer_should_reconnect(rc) && recoveries++ < 5 &&
++                    reconnect_device(info)) {
++                rc = libusb_control_transfer(info->dev, LIBUSB_ENDPOINT_IN,
++                            LIBUSB_REQUEST_GET_DESCRIPTOR, dti,
++                            LanguageID, Buffer, (uint16_t) BufferLength, 1000);
++            }
++        }
+ 
+         if(rc >= 0) {
+             fprintf(info->script, "blackbox: usb %d dsc ", dti);
+@@ -122,7 +270,7 @@
+     }
+ 
+     TRACE("rc=%d\n", rc);
+-    *LengthTransferred = rc;
++    *LengthTransferred = rc < 0 ? 0 : rc;
+ 
+     if(rc < 0)
+         return FALSE;
+@@ -171,17 +319,29 @@
+     printf("\r\n");
+ #endif
+     if(!info->playback) {
++        int recoveries = 0;
+         rc = libusb_control_transfer(info->dev,
+             SetupPacket.RequestType, SetupPacket.Request, SetupPacket.Value, SetupPacket.Index,
+             Buffer, SetupPacket.Length, 10000);
++        while(rc < 0 && transfer_should_reconnect(rc) && recoveries++ < 5 &&
++                reconnect_device(info)) {
++            rc = libusb_control_transfer(info->dev,
++                SetupPacket.RequestType, SetupPacket.Request, SetupPacket.Value, SetupPacket.Index,
++                Buffer, SetupPacket.Length, 10000);
++        }
+     }
+     else {
+         rc = SetupPacket.Length;
+     }
+     TRACE("rc=%d\n", rc);
+     
+-    if(rc < 0) 
++    if(rc < 0) {
++        /* Never leave LengthTransferred undefined: the UMDF emulation reads
++         * it and dereferencing stale stack garbage crashes far away from the
++         * root cause. */
++        *LengthTransferred = 0;
+         return FALSE;
++    }
+ #if 0 
+     printf("After: ");
+     for(i=0;i<BufferLength;i++)
+@@ -208,6 +368,19 @@
+ 
+ 
+     TRACE("PipeID=%d\n", PipeID);
++
++    if(fake_reset_pending && PipeID == 0x81) {
++        ULONG n = fake_reset_response_len;
++        if(n > BufferLength)
++            n = BufferLength;
++        for(i=0;i<(int)n;i++)
++            Buffer[i] = fake_reset_response[i];
++        if(LengthTransferred)
++            *LengthTransferred = n;
++        fake_reset_pending = 0;
++        TRACE("Synthetic factory-reset response (%u bytes)\n", (unsigned int)n);
++        return TRUE;
++    }
+ 
+     for(i=0;i<sizeof(info)/sizeof(*info);i++) {
+         if(info[i].PipeId == PipeID)
+@@ -228,10 +401,25 @@
+                         BufferLength, 
+                         (int*)LengthTransferred, 
+                         dev->timeouts[PipeID]+1000);
++                {
++                    int recoveries = 0;
++                    while(rc < 0 && transfer_should_reconnect(rc) && recoveries++ < 5 &&
++                            reconnect_device(dev)) {
++                        *(int*)LengthTransferred = 0;
++                        rc = libusb_bulk_transfer(
++                                dev->dev,
++                                PipeID,
++                                Buffer,
++                                BufferLength,
++                                (int*)LengthTransferred,
++                                dev->timeouts[PipeID]+1000);
++                    }
++                }
+                 //sleep(3);
+                 break;
+ 
+-            case UsbdPipeTypeInterrupt:
++            case UsbdPipeTypeInterrupt: {
++                int recoveries = 0;
+                 TRACE("interrupt xfer?\n");
+                 dev->abort[PipeID] = 1;
+                 for(i=0;;) {
+@@ -245,6 +433,10 @@
+                     
+                     TRACE("libusb_interrupt_transfer=%d!\n", rc);
+ 
++                    if(rc < 0 && transfer_should_reconnect(rc) &&
++                            recoveries++ < 3 && reconnect_device(dev))
++                        continue;
++
+                     if(rc == LIBUSB_ERROR_TIMEOUT) {
+                         if(dev->abort[PipeID] == 2) {
+                             WARN("Pipe was aborted!\n");
+@@ -265,6 +457,7 @@
+                 }
+                 dev->abort[PipeID] = 0;
+                 break;
++            }
+ 
+             default:
+                 ERR("unknown pipe type!\n");
+@@ -391,7 +584,54 @@
+         fprintf(dev->script, "\r\n");
+         fflush(dev->script);
+ 
++        if(!device_is_open(dev)) {
++            if(LengthTransferred)
++                *LengthTransferred = 0;
++            return FALSE;
++        }
++
+         if(Buffer[0] == 0x10 && Buffer[1] == 0 && Buffer[2] == 0) {
++            /* DESTRUCTIVE, opt-in: SYNAPTICS_REAL_FACTORY_RESET=1 actually
++             * delivers the factory-reset command to the sensor.  This ERASES
++             * all fingerprints, pairing keys and calibration data stored on
++             * the chip.  It is the only way for the pairing flow to converge
++             * when the device flash holds state from a previous owner
++             * (uunicorn #77: the driver resets again anyway when it detects
++             * foreign ownership, so the loop never converges otherwise).
++             * Subsequent sensor reboots are survived by reconnect_device(). */
++            const char *real_reset = getenv("SYNAPTICS_REAL_FACTORY_RESET");
++            if(real_reset && real_reset[0] == '1') {
++                TRACE("REAL factory reset requested: sending %u-byte command\n",
++                      (unsigned int)BufferLength);
++                send = 0;
++                rc = libusb_bulk_transfer(dev->dev,
++                        PipeID,
++                        Buffer,
++                        BufferLength,
++                        &send,
++                        dev->timeouts[PipeID]+1000);
++                TRACE("real reset write rc=%d send=%d\n", rc, send);
++                if(rc < 0) {
++                    ERR("REAL factory reset write failed - %s\n",
++                        libusb_error_name(rc));
++                    if(LengthTransferred)
++                        *LengthTransferred = 0;
++                    return FALSE;
++                }
++                if(LengthTransferred)
++                    *LengthTransferred = send;
++                return TRUE;
++            }
++            const char *fake_reset = getenv("SYNAPTICS_FAKE_FACTORY_RESET");
++            if(fake_reset && fake_reset[0] == '1') {
++                load_fake_reset_response();
++                fake_reset_pending = 1;
++                TRACE("Synthetic success for factory-reset-like write (%u bytes)\n",
++                      (unsigned int)BufferLength);
++                if(LengthTransferred)
++                    *LengthTransferred = BufferLength;
++                return TRUE;
++            }
+             abort();
+             return FALSE;
+         }
+@@ -402,6 +642,19 @@
+                 BufferLength, 
+                 &send, 
+                 dev->timeouts[PipeID]+1000);
++        {
++            int recoveries = 0;
++            while(rc < 0 && transfer_should_reconnect(rc) && recoveries++ < 5 &&
++                    reconnect_device(dev)) {
++                send = 0;
++                rc = libusb_bulk_transfer(dev->dev,
++                        PipeID,
++                        Buffer,
++                        BufferLength,
++                        &send,
++                        dev->timeouts[PipeID]+1000);
++            }
++        }
+         TRACE("rc=%d send=%d\n", rc, send);
+ 
+         if(rc < 0) {

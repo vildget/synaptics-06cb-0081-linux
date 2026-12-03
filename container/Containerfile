@@ -5,6 +5,7 @@
 FROM debian:bullseye AS builder
 
 ARG WINE_COMMIT=7a69a8274f50530a5665c5dc52810710e5e05f9a
+ARG FAKE_RESET=0
 
 WORKDIR /root
 
@@ -25,6 +26,7 @@ RUN printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archi
     libgnutls28-dev \
     libgettextpo-dev \
     libxml-libxml-perl \
+    patch \
     libssl-dev \
     libusb-1.0.0-dev \
     gcc-mingw-w64-x86-64 \
@@ -40,6 +42,13 @@ RUN mkdir -p /root/wine && cd /root/wine && \
     git remote add origin https://github.com/uunicorn/wine.git && \
     git fetch --depth 1 origin "${WINE_COMMIT}" && \
     git checkout FETCH_HEAD
+
+COPY fake-reset.patch /root/fake-reset.patch
+COPY ecdsa-sign-setup.patch /root/ecdsa-sign-setup.patch
+RUN if [ "${FAKE_RESET}" = "1" ]; then \
+        cd /root/wine && patch -p1 < /root/fake-reset.patch && \
+        patch -p1 < /root/ecdsa-sign-setup.patch; \
+    fi
 
 WORKDIR /root/wine
 RUN ./configure \
@@ -62,6 +71,13 @@ RUN make DESTDIR=build install
 # Minimal runtime container stage
 FROM debian:bullseye-slim
 
+# Lets the build helper notice that fake-reset.patch changed and refuse to
+# reuse an image built from an older shim revision.
+ARG FAKE_RESET_PATCH_SHA=unknown
+ARG CONTAINERFILE_SHA=unknown
+LABEL synaptics.fake-reset-patch="${FAKE_RESET_PATCH_SHA}" \
+      synaptics.containerfile-sha="${CONTAINERFILE_SHA}"
+
 RUN printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n' > /etc/apt/sources.list && \
     apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends \
     libusb-1.0-0 \
@@ -70,6 +86,14 @@ RUN printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archi
     libudev1 \
     ca-certificates && \
     rm -rf /var/lib/apt/lists/*
+
+# The fork's custom bcrypt dlopens the UNVERSIONED "libcrypto.so", which only
+# exists with libssl-dev (not installed in the runtime image). Without it,
+# openssl_init() leaves the pBN_*/pEC_* table NULL and the pairing ECDH
+# code crashes with "page fault on execute access to 0x0" at the first
+# EC math call. libcrypto.so.1.1 ships with libssl1.1: link it.
+RUN ln -sf libcrypto.so.1.1 usr/lib/x86_64-linux-gnu/libcrypto.so && \
+    ls -l usr/lib/x86_64-linux-gnu/libcrypto.so
 
 COPY --from=builder /root/wine/build/ /
 COPY --from=builder /usr/lib/gcc/x86_64-w64-mingw32/10-win32/libstdc++-6.dll \

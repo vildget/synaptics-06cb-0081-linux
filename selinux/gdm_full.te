@@ -1,0 +1,67 @@
+
+module gdm_full 1.0;
+
+require {
+	type var_lock_t;
+	type init_t;
+	type bpf_t;
+	type tmpfs_t;
+	type container_file_t;
+	type fusefs_t;
+	type container_runtime_exec_t;
+	type xdm_t;
+	type container_var_lib_t;
+	type usr_t;
+	type container_var_run_t;
+	type var_run_t;
+	type container_runtime_tmpfs_t;
+	class file { append create execute_no_trans getattr ioctl link lock map open read relabelfrom relabelto rename setattr unlink write };
+	class dir { add_name create relabelfrom relabelto remove_name rename reparent rmdir };
+	class lnk_file { create rename unlink };
+	class sock_file { create setattr unlink };
+	class fifo_file { create open read unlink write };
+	class filesystem { mount relabelfrom relabelto unmount };
+	class system start;
+	class bpf { prog_load prog_run };
+	class capability2 perfmon;
+}
+
+#============= init_t ==============
+allow init_t xdm_t:bpf prog_run;
+
+#============= xdm_t ==============
+allow xdm_t bpf_t:dir add_name;
+allow xdm_t bpf_t:file create;
+allow xdm_t container_file_t:dir { relabelto rmdir };
+allow xdm_t container_file_t:file { relabelto unlink };
+allow xdm_t container_file_t:filesystem { mount relabelfrom relabelto unmount };
+allow xdm_t container_runtime_exec_t:file execute_no_trans;
+
+#!!!! This avc can be allowed using the boolean 'domain_can_mmap_files'
+allow xdm_t container_runtime_exec_t:file map;
+allow xdm_t container_runtime_tmpfs_t:file { open read write };
+
+#!!!! This avc can be allowed using the boolean 'domain_can_mmap_files'
+allow xdm_t container_runtime_tmpfs_t:file map;
+allow xdm_t container_var_lib_t:dir { add_name create relabelfrom remove_name rename reparent rmdir };
+allow xdm_t container_var_lib_t:fifo_file { create open read unlink write };
+allow xdm_t container_var_lib_t:file { create getattr lock open read rename setattr unlink write };
+allow xdm_t container_var_lib_t:lnk_file { create rename unlink };
+allow xdm_t container_var_lib_t:sock_file { create setattr unlink };
+allow xdm_t container_var_run_t:dir { add_name create relabelfrom remove_name rmdir };
+allow xdm_t container_var_run_t:fifo_file { create open read unlink };
+allow xdm_t container_var_run_t:file { append create getattr ioctl link lock open read relabelfrom rename setattr unlink write };
+
+#!!!! This avc can be allowed using the boolean 'use_fusefs_home_dirs'
+allow xdm_t fusefs_t:dir add_name;
+allow xdm_t fusefs_t:filesystem mount;
+
+#!!!! This avc can be allowed using the boolean 'use_fusefs_home_dirs'
+allow xdm_t fusefs_t:lnk_file create;
+allow xdm_t init_t:system start;
+allow xdm_t self:bpf { prog_load prog_run };
+allow xdm_t self:capability2 perfmon;
+allow xdm_t tmpfs_t:filesystem relabelfrom;
+allow xdm_t usr_t:dir { relabelto rename reparent rmdir };
+allow xdm_t var_lock_t:file open;
+allow xdm_t var_run_t:file { lock setattr };

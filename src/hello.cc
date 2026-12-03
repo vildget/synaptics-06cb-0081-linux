@@ -2398,6 +2398,25 @@ struct breakpoint breakpoints[] = {
     { "00000001800D8C34", (unsigned char *)0x00000001800D8C34, handle_export_out },
 };
 
+// Diagnostics-only extended set (trusted upstream calibration hooks). It is
+// selected with SANDBOX_BREAKPOINTS_FULL=1 by synaptics-bio-enroll when
+// SYNAPTICS_SANDBOX_BREAKPOINTS=1 is also set. Never enabled by default.
+struct breakpoint breakpoints_full[] = {
+    { "new BiometricDevice, after memset", (unsigned char *)0x000000018007EE83, handle_new_biodev },
+    { "lookup capture blob", (unsigned char *)0x0000000180094B8A, handle_lookup_capture_blob },
+    { "maybe set sensor type", (unsigned char *)0x0000000180066AAE, print_regs },
+    { "00000001800666B0 start", (unsigned char *)0x00000001800666B0, handle_x }, // sets the sensor type from arg0+0x10
+    { "00000001800666B0 end", (unsigned char *)0x0000000180066AC2, handle_x_end }, // sets the sensor type from arg0+0x10
+    { "bytes per line", (unsigned char *)0x000000018007F94F, print_regs },
+    { "bytes per line 2", (unsigned char *)0x000000018007F93A, print_axbuf },
+    { "handle_avg", (unsigned char *)0x0000000180093FC8, handle_avg },
+    { "handle_scale_calibration_buffer_start", (unsigned char *)0x0000000180071AC0, handle_scale_calibration_buffer_start },
+    { "handle_scale_calibration_buffer_end", (unsigned char *)0x00000001800723F9, handle_scale_calibration_buffer_end },
+    { "line update", (unsigned char *)0x000000018008F950, handle_line_update },
+    { "hack_timeslot_table_for_regwrite_8000203c", (unsigned char *)0x0000000180087540, handle_hack_timeslot_table_for_regwrite_8000203c },
+    { 0 }
+};
+
 void
 nop()
 {
@@ -2488,7 +2507,12 @@ main(int argc, char *argv[])
 
     // Driver loaded, instument the code
     if(br && strcmp(br, "1") == 0) {
-        set_bps(breakpoints);
+        char *full = getenv("SANDBOX_BREAKPOINTS_FULL");
+        if(full && strcmp(full, "1") == 0) {
+            set_bps(breakpoints_full);
+        } else {
+            set_bps(breakpoints);
+        }
 
         // Test breakpoints
         blah();

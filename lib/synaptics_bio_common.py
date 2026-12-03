@@ -19,6 +19,7 @@ import time
 RUN_BIO_DIR = "/run/synaptics-bio"
 STATIC_STORE_DIR = "/usr/share/synaptics-bio/containers-storage"
 IMAGE_CANDIDATES = [
+    "localhost/wine:validity-fake-reset",
     "localhost/wine:validity",
     "wine:validity",
     "ghcr.io/abrakadabr/synaptics-06cb-0081-linux:latest",
@@ -40,6 +41,11 @@ _DELETE_EXPECTED_ORIG = {
     0x3EAA: bytes.fromhex("ffd0"),
     0x3EB8: bytes.fromhex("e802d8ffff"),
     0x3EBD: bytes.fromhex("9090"),
+}
+# 10 NOPs at file offset 0x3e94 (VMA 0x404894), just before Sleep(3000) and
+# setMode(2). There is room for one 5-byte call to reset() followed by 5 NOPs.
+_ENROLL_WBF_RESET_EXPECTED_ORIG = {
+    0x3E94: b"\x90" * 10,
 }
 
 
@@ -72,6 +78,7 @@ def ensure_isolated_storage_conf(uid, home_dir, static_store=STATIC_STORE_DIR, r
         return None
 
     try:
+        user_run = f"/run/user/{uid}"
         if runtime_base is not None:
             conf_dir = runtime_base
             graph_root = os.path.join(runtime_base, "graph")
@@ -85,14 +92,12 @@ def ensure_isolated_storage_conf(uid, home_dir, static_store=STATIC_STORE_DIR, r
                 graph_root = "/var/lib/synaptics-bio/containers-storage"
             else:
                 graph_root = os.path.join(RUN_BIO_DIR, "containers-graph")
-        else:
-            user_run = f"/run/user/{uid}"
-            if (
-                not os.path.isdir(user_run)
-                or os.path.islink(user_run)
-                or os.stat(user_run).st_uid != uid
-            ):
-                return None
+        elif (
+            os.path.isdir(user_run)
+            and not os.path.islink(user_run)
+            and os.stat(user_run).st_uid == uid
+            and os.access(user_run, os.W_OK, effective_ids=True)
+        ):
             conf_dir = user_run
             run_root = os.path.join(user_run, "synaptics-bio-run")
             local_share = os.path.join(home_dir, ".local", "share")
@@ -100,6 +105,32 @@ def ensure_isolated_storage_conf(uid, home_dir, static_store=STATIC_STORE_DIR, r
                 graph_root = os.path.join(local_share, "synaptics-bio", "containers-storage")
             else:
                 graph_root = os.path.join(user_run, "synaptics-bio-graph")
+        else:
+            # No writable user runtime dir (system services like the GDM/PAM
+            # helper running as gdm's uid 42). Fall back to a per-uid scratch
+            # conf dir under /run/synaptics-bio; podman still reads the shared
+            # read-only image store, while each credential context keeps its
+            # own conf/graph/run roots. The per-uid dir must be created by the
+            # CALLING uid, not root (root-created dirs with 0700 would stay
+            # unreadable for the service uid);  /run/synaptics-bio itself is
+            # root-owned 0755 so only traversal is needed.
+            scratch = os.path.join(RUN_BIO_DIR, f"cred-{uid}")
+            try:
+                os.makedirs(RUN_BIO_DIR, mode=0o755, exist_ok=True)
+                os.makedirs(scratch, mode=0o700, exist_ok=True)
+            except Exception:
+                return None
+            if os.stat(scratch).st_uid != uid:
+                # Root pre-created it for a different uid: use a suffix that
+                # this process can own instead of failing.
+                scratch = os.path.join(RUN_BIO_DIR, f"cred-{uid}-{os.getpid()}")
+                try:
+                    os.makedirs(scratch, mode=0o700, exist_ok=True)
+                except Exception:
+                    return None
+            conf_dir = scratch
+            run_root = os.path.join(scratch, "run")
+            graph_root = os.path.join(scratch, "graph")
 
         os.makedirs(graph_root, mode=0o700, exist_ok=True)
         os.makedirs(run_root, mode=0o700, exist_ok=True)
@@ -480,6 +511,34 @@ def acquire_hardware_lock(mode="interactive", timeout=3.5, lock_paths=None):
         time.sleep(0.1)
 
 
+def ensure_wine_prefix_readable(opt_dir):
+    """Make the persistent Wine prefix readable by non-root users.
+
+    synaptics-bio-auth runs in unprivileged PAM sessions and copies the shared
+    prefix into its per-run tmpfs (it must never write to the shared prefix).
+    Root creates the prefix with restrictive bits, so after every enrollment
+    run we normalize dirs to 0755 and files to 0644.
+    """
+    root = os.path.join(opt_dir, "wine-prefix")
+    if not opt_dir or not os.path.isdir(root):
+        return
+    try:
+        os.chmod(root, 0o755)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(root):
+        for d in dirnames:
+            try:
+                os.chmod(os.path.join(dirpath, d), 0o755)
+            except OSError:
+                pass
+        for f in filenames:
+            try:
+                os.chmod(os.path.join(dirpath, f), 0o644)
+            except OSError:
+                pass
+
+
 def ensure_calibration_permissions(opt_dir):
     """
     Ensure runtime-generated CalibrationData.blob and *.uint property files in opt_dir
@@ -558,8 +617,84 @@ def get_usb_dev_path(sysfs_glob="/sys/bus/usb/devices/*"):
     return None
 
 
+USB_CHAR_MAJOR = 189  # Linux allocates char major 189 to the whole USB bus.
+
+
+def patch_harness_poll_intervals(src_bytes):
+    """Shrink the harness's busy-wait poll intervals (hello.cc while-loops).
+
+    The identify/enroll request-completion loops poll with Sleep(200) /
+    Sleep(100), which pads every phase by several hundred milliseconds
+    (observed: 0.79 s identifyFeatureSet, ~1.0 s enrollment update).
+    Rewriting the Sleep immediates (200 → 10 ms, 100 → 10 ms) makes the
+    scans feel near-instant; CPU cost is negligible at 10 ms for
+    sub-second operations.
+    """
+    data = bytearray(src_bytes)
+    counts = [0, 0]
+    for idx, (old, new) in enumerate((
+        (bytes.fromhex("b9c8000000"), None),  # mov rcx, 200  -> Sleep(200)
+        (bytes.fromhex("b964000000"), None),  # mov rcx, 100  -> Sleep(100)
+    )):
+        new = bytes.fromhex("b90a000000")    # mov rcx, 10
+        start = 0
+        while True:
+            i = data.find(old, start)
+            if i < 0:
+                break
+            # only rewrite when followed by a rel32 call to Sleep; be safe:
+            # heuristically just patch the immediate; these constants only
+            # appear for Sleep() args in this binary set.
+            data[i + 1:i + 5] = new[1:5]
+            counts[idx] += 1
+            start = i + 5
+    return bytes(data), counts
+
+
+def get_usb_container_device_args(sysfs_glob="/sys/bus/usb/devices/*", euid=None):
+    """Container arguments that survive sensor USB re-enumeration.
+
+    The sensor re-enumerates (fresh /dev/bus/usb node and kernel minor number)
+    during first-time provisioning. A single exact-node ``--device`` passthrough
+    makes the new node invisible/unusable inside the container, so a reconnect
+    shim would never succeed: libusb cannot find or open the re-enumerated
+    device. Two layers fix that:
+
+    * bind the whole ``/dev/bus/usb`` directory with ``-v`` (a plain directory
+      bind, so kernel-created device nodes show up in the container even when
+      they appear after container start);
+    * for rootful podman, pre-authorize the USB char major via
+      ``--device-cgroup-rule`` so the new minor is not blocked by the container
+      device controller. Rootless podman rejects device cgroup rules
+      ("not supported in rootless mode"), but it installs no device BPF filter,
+      so the bind alone suffices there.
+
+    ``--device /dev/bus/usb`` was deliberately replaced by the ``-v`` form:
+    some podman versions resolve a ``--device`` directory into per-node binds
+    at start, so nodes created later never appear inside the container.
+
+    Falls back to the exact node when ``/dev/bus/usb`` is unavailable.
+    """
+    if euid is None:
+        euid = os.geteuid()
+    if not os.path.isdir("/dev/bus/usb"):
+        dev = get_usb_dev_path(sysfs_glob)
+        return ["--device", dev] if dev else []
+    args = ["-v", "/dev/bus/usb:/dev/bus/usb"]
+    if euid == 0:
+        args += ["--device-cgroup-rule", f"c {USB_CHAR_MAJOR}:* rmw"]
+    return args
+
+
 def find_container_image(clean_env, podman_base=None):
-    """Return the first available Wine container image tag."""
+    """Return the first available Wine container image tag.
+
+    The opt-in `wine:validity-fake-reset` image is preferred whenever it is
+    present: it carries the re-enumeration-reconnect WinUSB shim and the
+    fingerprint/ECDH/ECDSA crypto fixes, both of which the plain
+    `localhost/wine:validity` image lacks. Fallback order below keeps the
+    stock image working for setups that never built the opt-in one.
+    """
     if podman_base is None:
         podman_base = ["podman"]
     for candidate in IMAGE_CANDIDATES:
@@ -850,8 +985,41 @@ def patch_enroll_binary(src_path, dst_path, target_user, target_uid, finger_id=1
     # 5. Patch jump over Sleep(10000) + identify() at 0x3ebd: 90 90 -> eb 41
     data[0x3EBD:0x3EBF] = b"\xeb\x41"
 
+    # 6. Shrink poll Sleep(200/100) to 10ms so waiting loops don't add
+    #    several hundred ms per phase.
+    _polled, _ = patch_harness_poll_intervals(bytes(data))
+    data.clear()
+    data.extend(_polled)
+
     with open(dst_path, "wb") as f:
         f.write(data)
+    os.chmod(dst_path, 0o700)
+
+
+def patch_enroll_binary_with_wbf_reset(src_path, dst_path, target_user, target_uid, finger_id=1):
+    """
+    Apply the normal enrollment patches, then call reset() before setMode(2).
+
+    reset() issues IOCTL_BIOMETRIC_RESET (0x440008), which asks the WBDI driver
+    to return the sensor to an idle state. This is distinct from the factory
+    reset USB write that the Wine shim deliberately aborts.
+    """
+    with open(src_path, "rb") as f:
+        data = bytearray(f.read())
+
+    _verify_binary_signatures(
+        data, _ENROLL_WBF_RESET_EXPECTED_ORIG, "enroll.exe WBF reset call site"
+    )
+
+    # Reuse the normal patcher so UID, subfactor, identity label, and sleep/jump
+    # patches stay byte-for-byte identical to the default enrollment path.
+    patch_enroll_binary(src_path, dst_path, target_user, target_uid, finger_id)
+
+    # _Z5resetv is at VMA 0x401f8a; the call site is VMA 0x404894 (file 0x3e94).
+    rel_reset = 0x401F8A - (0x404894 + 5)
+    with open(dst_path, "r+b") as f:
+        f.seek(0x3E94)
+        f.write(b"\xe8" + struct.pack("<i", rel_reset))
     os.chmod(dst_path, 0o700)
 
 
@@ -890,6 +1058,12 @@ def patch_delete_binary(src_path, dst_path, target_uid, finger_id=None):
 
     # 5. Patch jump over Sleep(10000) + identify() at 0x3ebd: 90 90 -> eb 41
     data[0x3EBD:0x3EBF] = b"\xeb\x41"
+
+    # 6. Shrink poll Sleep(200/100) to 10ms so waiting loops don't add
+    #    several hundred ms per phase.
+    _polled, _ = patch_harness_poll_intervals(bytes(data))
+    data.clear()
+    data.extend(_polled)
 
     with open(dst_path, "wb") as f:
         f.write(data)

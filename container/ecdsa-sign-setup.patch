@@ -1,0 +1,32 @@
+diff --git a/dlls/bcrypt/secrets.c b/dlls/bcrypt/secrets.c
+index a3f7922..6ea231c 100644
+--- a/dlls/bcrypt/secrets.c
++++ b/dlls/bcrypt/secrets.c
+@@ -212,8 +212,8 @@ int ecc_sign(
+     }
+ #endif
+ 
+-    BIGNUM *kinv;
+-    BIGNUM *rp;
++    BIGNUM *kinv = NULL;
++    BIGNUM *rp = NULL;
+ 
+ #if 0
+     if(!pECDSA_sign_setup(key, NULL, &kinv, &rp)) {
+@@ -221,8 +221,14 @@ int ecc_sign(
+         return -1;
+     }
+ #else
+-    pBN_hex2bn(&kinv, kinv_hex);
+-    pBN_hex2bn(&rp, rp_hex);
++    /* BN_hex2bn with the hard-coded kinv/rp_hex constants crashes inside
++     * libcrypto in this environment (page fault reading 0x10, backtrace
++     * ecc_sign+0xdb in libcrypto). pECDSA_sign_setup is the proper
++     * per-signature precomputation path and is already loaded. */
++    if(!pECDSA_sign_setup(key, NULL, &kinv, &rp)) {
++        ERR("oops, ECDSA_sign_setup failed\n");
++        return -1;
++    }
+ #endif
+     ERR("kinv=%s\n", sBN_bn2hex(kinv));
+     ERR("rp=%s\n", sBN_bn2hex(rp));
